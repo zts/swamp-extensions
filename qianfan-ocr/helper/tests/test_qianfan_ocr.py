@@ -1,10 +1,15 @@
+import contextlib
 import fcntl
 import json
 import os
+import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -670,3 +675,236 @@ def test_only_a_process_running_qianfan_ocr_py_is_a_helper(tmp_path, name, helpe
     finally:
         process.kill()
         process.wait(timeout=5)
+
+
+# A model left in memory: extract --leave-model-loaded and the model process.
+
+
+@pytest.fixture
+def short_cache():
+    """A cache directory with a path short enough for a Unix socket in it,
+    which pytest's tmp_path is not on macOS. Any model process left in it is
+    killed at the end."""
+    cache = Path(tempfile.mkdtemp(dir="/tmp", prefix="qo-"))
+    try:
+        yield cache
+    finally:
+        try:
+            pid = _holder(cache / "qianfan-ocr" / "model.lock")["pid"]
+            if _alive(pid):
+                os.kill(pid, signal.SIGKILL)
+                _wait_for(lambda: not _alive(pid), 5)
+        except (OSError, ValueError, KeyError):
+            pass
+        shutil.rmtree(cache, ignore_errors=True)
+
+
+def _extract(stub, cache, image, *flags, env_extra=None, timeout=30):
+    return subprocess.run(
+        [sys.executable, str(stub), "extract", f"--image={image}", "--prompt=p", *flags],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "XDG_CACHE_HOME": str(cache), **(env_extra or {})},
+        timeout=timeout,
+    )
+
+
+def test_leave_model_loaded_is_read_from_the_command_line():
+    args = build_parser().parse_args(["extract", "--image=a", "--prompt=p"])
+    assert args.leave_model_loaded == 0
+    args = build_parser().parse_args(
+        ["extract", "--image=a", "--prompt=p", "--leave-model-loaded=2.5"]
+    )
+    assert args.leave_model_loaded == 2.5
+
+
+def test_the_model_process_outlives_a_killed_run(tmp_path, short_cache):
+    """A parent holds the helper's pipes, as swamp does. SIGKILL it during
+    the read: the helper goes, but the model process finishes the read, stays,
+    and serves the next run."""
+    stub = _stub_helper(tmp_path)
+    lock = short_cache / "qianfan-ocr" / "model.lock"
+    (a,) = _images(tmp_path, "a.png")
+    parent = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent(
+                f"""
+                import subprocess, sys, time
+                helper = subprocess.Popen(
+                    [sys.executable, {str(stub)!r}, "--watch-stdin", "extract",
+                     "--image={a}", "--prompt=p", "--leave-model-loaded=30"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                print(helper.pid, flush=True)
+                time.sleep(600)
+                """
+            ),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "XDG_CACHE_HOME": str(short_cache), "STUB_GENERATE_S": "3"},
+    )
+    helper_pid = int(parent.stdout.readline())
+    try:
+        assert _wait_for(lambda: (lock.parent / "model.sock").exists(), 10)
+        model_pid = _holder(lock)["pid"]
+        assert _holder(lock)["command"] == "serve"
+        time.sleep(0.5)  # the read is under way
+        parent.kill()
+        parent.wait(timeout=5)
+        assert _wait_for(lambda: not _alive(helper_pid), 5), "helper outlived its parent"
+        time.sleep(3.5)  # past the end of the read it was asked for
+        assert _alive(model_pid), "the model process went with the run"
+        assert not _lock_is_free(lock)
+    finally:
+        if _alive(helper_pid):
+            os.kill(helper_pid, signal.SIGKILL)
+
+    result = _extract(stub, short_cache, a)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["modelInMemory"] is True
+    assert json.loads(result.stdout)["loadMs"] == 0
+
+
+def test_the_model_process_survives_peers_that_close_without_asking(tmp_path, short_cache):
+    """extract-batch's check and a cancelled run connect and close at once;
+    that must end the connection, never the model process."""
+    stub = _stub_helper(tmp_path)
+    lock = short_cache / "qianfan-ocr" / "model.lock"
+    (a,) = _images(tmp_path, "a.png")
+    first = _extract(stub, short_cache, a, "--leave-model-loaded=30")
+    assert first.returncode == 0, first.stderr
+    assert json.loads(first.stdout)["modelInMemory"] is False
+    model_pid = _holder(lock)["pid"]
+
+    for _ in range(20):
+        peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        peer.connect(str(lock.parent / "model.sock"))
+        peer.close()
+    time.sleep(0.5)
+    assert _alive(model_pid), "a peer that closed took the model process down"
+
+    again = _extract(stub, short_cache, a)
+    assert again.returncode == 0, again.stderr
+    assert json.loads(again.stdout)["modelInMemory"] is True
+
+
+def test_a_waiting_batch_fails_when_a_model_appears_in_memory(tmp_path, short_cache):
+    """A batch that waits its turn behind a run must fail, not go on waiting,
+    once that run has left a model in memory."""
+    stub = _stub_helper(tmp_path)
+    lock = short_cache / "qianfan-ocr" / "model.lock"
+    lock.parent.mkdir(parents=True)
+    (a,) = _images(tmp_path, "a.png")
+    holder = _hold_lock(lock, 30)
+    batch = subprocess.Popen(
+        [sys.executable, str(stub), "extract-batch"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "XDG_CACHE_HOME": str(short_cache)},
+    )
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        batch.stdin.write(
+            _requests([{"id": "0", "image": a, "prompt": "p", "maxNewTokens": 1}])
+        )
+        batch.stdin.flush()
+        time.sleep(1)
+        assert batch.poll() is None, "the batch did not wait for the lock"
+        listener.bind(str(lock.parent / "model.sock"))
+        listener.listen(8)
+        stdout, _ = batch.communicate(timeout=5)
+        assert batch.returncode == 1
+        error = json.loads(stdout)["error"]
+        assert "a model is in memory" in error
+        assert "stop" in error
+        assert not _lock_is_free(lock)
+    finally:
+        listener.close()
+        batch.kill()
+        holder.kill()
+        holder.wait(timeout=5)
+
+
+def test_a_run_gives_up_waiting_for_a_busy_model_in_memory(tmp_path, short_cache):
+    stub = _stub_helper(tmp_path)
+    lock = short_cache / "qianfan-ocr" / "model.lock"
+    (a,) = _images(tmp_path, "a.png")
+    busy = subprocess.Popen(
+        [sys.executable, str(stub), "extract", f"--image={a}", "--prompt=p", "--leave-model-loaded=30"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "XDG_CACHE_HOME": str(short_cache), "STUB_GENERATE_S": "3"},
+    )
+    try:
+        assert _wait_for(lambda: (lock.parent / "model.sock").exists(), 10)
+        time.sleep(0.5)  # its read is under way
+        start = time.monotonic()
+        result = _extract(stub, short_cache, a, "--lock-timeout=0.5")
+        assert time.monotonic() - start < 2.5
+        assert result.returncode == 1
+        error = json.loads(result.stdout)["error"]
+        assert "gave up after 0.5s waiting for the model in memory" in error
+        stdout, stderr = busy.communicate(timeout=10)
+        assert busy.returncode == 0, stderr
+        assert json.loads(stdout)["modelInMemory"] is False
+    finally:
+        busy.kill()
+
+
+def test_a_revision_that_is_not_installed_gets_the_stop_error_beside_a_model_in_memory(
+    short_cache, tmp_path, monkeypatch
+):
+    """With a model in memory, a run for another revision is told to run
+    stop, even when that revision is not in the cache; with none in memory it
+    is told to run install, as before."""
+
+    def uncached(model_id, revision):
+        raise qianfan_ocr.HelperError(f"model {model_id}@{revision} is not in the cache; run install")
+
+    lock = short_cache / "qianfan-ocr" / "model.lock"
+    lock.parent.mkdir(parents=True)
+    monkeypatch.setattr(qianfan_ocr, "cached_snapshot", uncached)
+    monkeypatch.setattr(qianfan_ocr, "lock_path", lambda: lock)
+    (a,) = _images(tmp_path, "a.png")
+
+    with pytest.raises(qianfan_ocr.HelperError, match="run install"):
+        qianfan_ocr.extract(a, "p", "baidu/Qianfan-OCR", "other", 8)
+
+    # A stand-in model process: it holds the lock and greets each connection.
+    holder = _hold_lock(lock, 30)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(lock.parent / "model.sock"))
+    listener.listen(8)
+
+    def greet():
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            with conn, contextlib.suppress(OSError):
+                conn.sendall(
+                    json.dumps(
+                        {"type": "hello", "pid": holder.pid, "model": "baidu/Qianfan-OCR", "revision": "abc"}
+                    ).encode()
+                    + b"\n"
+                )
+
+    threading.Thread(target=greet, daemon=True).start()
+    try:
+        with pytest.raises(qianfan_ocr.HelperError, match="Run the stop method") as raised:
+            qianfan_ocr.extract(a, "p", "baidu/Qianfan-OCR", "other", 8)
+        assert "baidu/Qianfan-OCR@abc is in memory" in str(raised.value)
+        assert "asked for baidu/Qianfan-OCR@other" in str(raised.value)
+    finally:
+        listener.close()
+        holder.kill()
+        holder.wait(timeout=5)

@@ -72,26 +72,30 @@ the stem of the image file, or `ocr-` and the `name` argument. For example,
 
 The `ocr` resource has these fields:
 
-| Field        | Description                                                         |
-| ------------ | ------------------------------------------------------------------- |
-| `rawOutput`  | This field is the answer of the model, as the model made it.        |
-| `parsed`     | This field is the JSON object in the answer, if the answer has one. |
-| `parsedOk`   | This field says if `parsed` has a value.                            |
-| `model`      | This field is the model that ran.                                   |
-| `revision`   | This field is the revision of the model that ran.                   |
-| `device`     | This field is `mps`, `cuda` or `cpu`.                               |
-| `dtype`      | This field is `bfloat16` or `float32`.                              |
-| `lockWaitMs` | This field is the time of the wait for a different run to end.      |
-| `loadMs`     | This field is the time of the load of the model.                    |
-| `generateMs` | This field is the time of the generation of the answer.             |
-| `image`      | This field is the image that the run read.                          |
-| `prompt`     | This field is the prompt that the run gave to the model.            |
+| Field           | Description                                                                                             |
+| --------------- | ------------------------------------------------------------------------------------------------------- |
+| `rawOutput`     | This field is the answer of the model, as the model made it.                                            |
+| `parsed`        | This field is the JSON object in the answer, if the answer has one.                                     |
+| `parsedOk`      | This field says if `parsed` has a value.                                                                |
+| `model`         | This field is the model that ran.                                                                       |
+| `revision`      | This field is the revision of the model that ran.                                                       |
+| `device`        | This field is `mps`, `cuda` or `cpu`.                                                                   |
+| `dtype`         | This field is `bfloat16` or `float32`.                                                                  |
+| `lockWaitMs`    | This field is the time of the wait for a different run to end.                                          |
+| `loadMs`        | This field is the time of the load of the model.                                                        |
+| `modelInMemory` | This field is true if the run used a model that was in memory. It is false if the run loaded the model. |
+| `generateMs`    | This field is the time of the generation of the answer.                                                 |
+| `image`         | This field is the image that the run read.                                                              |
+| `prompt`        | This field is the prompt that the run gave to the model.                                                |
 
 On the Mac of the author, with MPS, the load of the model took 14s. The model
 read the sample image in 19s. The full run took about 50s.
 
+If `modelInMemory` is true, `loadMs` is 0.
+
 The load of the model takes most of the time of an `extract`. Each `extract`
-loads the model again. For many images, use `extractBatch`.
+loads the model again, unless a model is in memory. For many images, use
+`leaveModelLoadedSeconds`.
 
 `extract` never downloads. It runs uv offline and Hugging Face offline. In these
 cases, `extract` fails and the message says to run `install`:
@@ -103,7 +107,82 @@ cases, `extract` fails and the message says to run `install`:
 If the helper starts and then fails, `extract` gives the error of the helper.
 For example, the operating system can stop the helper for lack of memory.
 
-## extractBatch
+## leaveModelLoadedSeconds
+
+`leaveModelLoadedSeconds` is an argument of `extract`. Its value is a number of
+seconds. The default is 0. With a value more than 0, the model stays in memory
+after the run ends:
+
+```sh
+swamp behavior run ocr extract \
+  --input imagePath=scans/page-1.png \
+  --input 'prompt=Transcribe all the text in this image.' \
+  --input leaveModelLoadedSeconds=120
+```
+
+With the default, or with the value 0, `extract` loads the model and the helper
+stops when the run ends. No process stays on the machine.
+
+With a value more than 0, the helper starts a model process. The model process
+is one Python process. It loads the model, holds the model lock and uses about
+10GB of memory. The model process stays on the machine after the run ends. It
+also stays in these cases:
+
+- You cancel the run.
+- swamp exits or crashes.
+- A signal kills swamp.
+
+The time that the model stays in memory with no image to read is the idle
+period. The length of the idle period is the value of `leaveModelLoadedSeconds`.
+The idle period starts when the load of the model ends. Each read of an image
+starts the idle period again from zero. When the idle period ends, the model
+process stops and the memory becomes free. Then no process of the extension
+stays on the machine.
+
+A subsequent `extract` uses the model in memory and does not load the model
+again. The `modelInMemory` field of its `ocr` resource is true, and `loadMs` is
+0. These runs use the model in memory:
+
+- A run from a different swamp process.
+- A run from a different instance of the extension.
+- A run from a different swamp repository of the same user.
+- A run that gives a different value of `leaveModelLoadedSeconds`.
+- A run that gives no value of `leaveModelLoadedSeconds`.
+
+The run that loads the model sets the length of the idle period. A subsequent
+run does not change the length. Only `stop` makes the memory free before the
+idle period ends.
+
+The model in memory reads one image at a time. A run waits for its turn. If you
+cancel a run, the model process completes a read that it started.
+
+If a model is in memory and an `extract` asks for a different `model` or
+`revision`, the run fails. The model in memory stays. The error says to run
+`stop`. Run `stop`, then run the `extract` again.
+
+`extractBatch` does not use a model in memory. If a model is in memory,
+`extractBatch` fails and the error says to run `stop`.
+
+While a model is in memory, the log of a run does not show the progress of the
+load or of the read. The model process writes its progress to
+`~/.cache/qianfan-ocr/serve.log`. If `XDG_CACHE_HOME` is set, the file is below
+that directory. The log of the run gives the PID of the model process and the
+path of this file.
+
+The model process listens on the socket `model.sock` in the same directory as
+the model lock. Some operating systems permit a maximum of approximately 100
+characters for the path of a socket. If `XDG_CACHE_HOME` makes the path longer,
+the model process does not start and the run fails.
+
+If you update the extension while a model is in memory, the model process of the
+old version continues until its idle period ends. Run `stop` after an update.
+
+## extractBatch (deprecated)
+
+`extractBatch` is deprecated, and a future version will not have it. Use
+`extract` with [leaveModelLoadedSeconds](#leavemodelloadedseconds). If an
+`extract` left a model in memory, `extractBatch` fails and the error says to run
+`stop`.
 
 `extractBatch` loads the model one time and reads each image in the list with
 it. Then the helper stops. Thus a batch of letters needs one load of the model,
@@ -195,19 +274,33 @@ The model lock is the file `$XDG_CACHE_HOME/qianfan-ocr/model.lock`. If
 runs of one user take turns, from each instance or repository. A run by a
 different user, or with a different `XDG_CACHE_HOME`, does not wait.
 
+A model in memory holds the model lock for as long as it stays. Thus a maximum
+of one model is in memory for one model lock. See
+[leaveModelLoadedSeconds](#leavemodelloadedseconds).
+
 `extract` and `extractBatch` wait while a different run holds the model lock.
 The default wait has no limit. With `--input lockTimeoutSeconds=600`, the wait
 stops after ten minutes. The run then fails, and the error identifies the holder
 of the model lock.
+
+An `extract` also waits for its turn on a model in memory, while that model
+reads an image for a different run. `lockTimeoutSeconds` sets the limit of this
+wait also.
 
 When a wait starts, the log shows a message that identifies the holder of the
 model lock.
 
 ## stop
 
-The helper stops when the swamp process that started it is gone, also after
-`kill -9`. Thus a helper does not usually stay. If a helper continues to run and
-holds the model lock, `stop` finds it and stops it:
+`stop` stops the process that holds the model lock. It stops these processes:
+
+- A model in memory, which an `extract` with `leaveModelLoadedSeconds` left.
+  `stop` makes its memory free immediately.
+- A helper that continues to run after its run ended.
+
+If no run gave `leaveModelLoadedSeconds`, the helper stops when the swamp
+process that started it is gone, also after `kill -9`. Thus such a helper does
+not usually stay.
 
 ```sh
 swamp behavior run ocr stop
@@ -219,7 +312,7 @@ has these fields:
 | Field     | Description                                                                                                                                         |
 | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `found`   | This field is `running`, `stale` or `none`. `running` means that a helper held the model lock. `stale` means that the data about the holder is old. |
-| `holder`  | This field has the `pid` of the helper, the `parentPid` of uv, `startedAt`, `command` and `batchId`.                                                |
+| `holder`  | This field has the `pid` of the helper, the `parentPid` of uv, `startedAt`, `command` and `batchId`. For a model in memory, `command` is `serve`.   |
 | `stopped` | This field says if the helper is gone now.                                                                                                          |
 | `signal`  | This field is `SIGTERM` or `SIGKILL`. It is `SIGKILL` if the helper did not stop in the 10 seconds after `SIGTERM`.                                 |
 
@@ -250,6 +343,11 @@ swamp datastore lock release --force --model @zts/qianfan-ocr/<id>
 If the swamp process of a run is alive, cancel that run and do not use `stop`.
 
 ## What a run does when it fails or stops
+
+This section applies to a run that did not start a model in memory and did not
+use one. For a model in memory, see
+[leaveModelLoadedSeconds](#leavemodelloadedseconds): the model process stays
+when the run fails or stops.
 
 If you cancel a swamp run, uv and the helper stop, and the model lock becomes
 free.
@@ -314,6 +412,19 @@ uv run --no-project --with pytest --with 'huggingface-hub>=2.4.0' \
   pytest -p no:cacheprovider helper/tests
 ```
 
-The Python tests need no torch and no model. After a change to the dependencies
-of the helper, run `uv lock --script helper/qianfan_ocr.py` to make the lock
-file again.
+These tests need no torch and no model. After a change to the dependencies of
+the helper, run `uv lock --script helper/qianfan_ocr.py` to make the lock file
+again.
+
+This command runs the end-to-end tests of `leaveModelLoadedSeconds`. The first
+command does not run them:
+
+```sh
+~/.swamp/deno/deno test --no-config --allow-all e2e/leave_model_loaded_e2e.ts
+```
+
+The end-to-end tests use the real model and real `swamp` processes. They need
+`swamp` and uv on `PATH`, about 10GB of free memory and some minutes. They load
+the model on the machine and use its model lock. If a different run holds the
+model lock, they do not start. They make two swamp repositories for the test,
+and they remove them from the workspaces list of swamp when they end.

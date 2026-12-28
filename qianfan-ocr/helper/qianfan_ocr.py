@@ -18,8 +18,14 @@ Subcommands print one JSON object on stdout; progress goes to stderr.
       it is already there in full.
   extract  --image PATH --prompt TEXT [--model ID] [--revision SHA]
            [--max-new-tokens N] [--batch-id ID] [--lock-timeout SECONDS]
+           [--leave-model-loaded SECONDS]
       Read the image with the model. Never downloads: a model that is not
-      fully cached is an error that says to run install.
+      fully cached is an error that says to run install. With
+      --leave-model-loaded above 0, the model is loaded by a model process
+      (serve, below) that outlives this run; a run that finds a model process
+      has it read the image and loads nothing, and its result has
+      "modelInMemory": true. A model process with another model or revision
+      is an error that says to run stop.
   extract-batch  [--model ID] [--revision SHA] [--batch-id ID]
                  [--lock-timeout SECONDS]
       Read many images with one load of the model. The first line of stdin is
@@ -30,6 +36,14 @@ Subcommands print one JSON object on stdout; progress goes to stderr.
       per image as it finishes (with "error" for an image that failed), then
       {"type": "end", "count"}. Each line is flushed as it is written, so a
       crash keeps the items that finished. Never downloads, like extract.
+      Fails when a model process holds the model: it never uses one.
+  serve  --model ID --revision SHA --idle-seconds N --lock-fd FD
+         [--batch-id ID]
+      The model process; extract starts it, nothing else does. It inherits
+      the held model lock as FD and keeps it for its whole life, loads the
+      model, and reads one image per connection to model.sock beside the
+      lock. It exits once N seconds pass after the load or the last read
+      with no new read. Its stderr is serve.log beside the lock.
 
 With --watch-stdin, the helper exits as soon as its stdin closes: the caller
 holds it open for the whole run, so a caller that dies, even by SIGKILL, takes
@@ -56,6 +70,7 @@ import fcntl
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -74,6 +89,10 @@ DEFAULT_REVISION = "623bf5d20d446abdb36606aa4547cd0c18886fe5"
 
 class HelperError(Exception):
     """An error reported to the caller as {"error": ...} on stdout."""
+
+
+class ServerGone(Exception):
+    """The model process went away before it greeted this run."""
 
 
 def parse_model_json(raw):
@@ -103,6 +122,27 @@ def lock_path():
     """The machine-wide lock file that runs of the model take turns on."""
     cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
     return Path(cache) / "qianfan-ocr" / "model.lock"
+
+
+def socket_path():
+    """Where a model process listens, beside the lock."""
+    return lock_path().parent / "model.sock"
+
+
+def serve_log_path():
+    """The model process's stderr, beside the lock."""
+    return lock_path().parent / "serve.log"
+
+
+def connect_server():
+    """A connection to the model process, or None when none is listening."""
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        conn.connect(str(socket_path()))
+    except OSError:  # no socket, nothing listening, or a path too long
+        conn.close()
+        return None
+    return conn
 
 
 # qianfan_ocr.py as a whole argument or the end of a path, not part of a
@@ -170,50 +210,65 @@ def remove_holder(path):
 
 
 @contextlib.contextmanager
-def model_lock(path, owner=None, timeout=None, is_helper=is_helper_process):
-    """Hold an exclusive lock on path; yields {"ms": time spent waiting}.
+def model_lock(path, owner=None, timeout=None, held=None, is_helper=is_helper_process):
+    """Hold an exclusive lock on path; yields {"ms": time spent waiting, ...}.
 
     One model load needs about 10GB of memory, so runs from any swamp instance
     or repo on this machine load and generate one at a time. While it waits,
     it says who holds the lock; with timeout, it gives up after that many
     seconds. Once it has the lock, it records owner in holder.json.
+
+    held, when given, is called each time the lock is found held. If it
+    raises, the wait ends with that error. If it returns something other than
+    None, the wait ends without the lock: the yielded "served" is that value,
+    and there is no holder record and nothing to release. Otherwise "served"
+    is None and "fd" is the lock's descriptor. A body that passes the lock on
+    to a child sets "handed_over": the descriptor is then closed without
+    unlocking, since an unlock would release the lock the child inherited.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    waited = {"ms": 0}
+    waited = {"ms": 0, "served": None, "fd": None}
     with open(path, "a") as handle:
         start = time.monotonic()
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            held_by = describe_holder(read_holder(path), is_helper)
-            print(
-                f"waiting for the model lock {path}, {held_by}",
-                file=sys.stderr,
-                flush=True,
-            )
-            if timeout is None:
-                fcntl.flock(handle, fcntl.LOCK_EX)
-            else:
-                while True:
-                    try:
-                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.monotonic() - start >= timeout:
-                            held_by = describe_holder(read_holder(path), is_helper)
-                            raise HelperError(
-                                f"gave up after {timeout:g}s waiting for the model "
-                                f"lock {path}, {held_by}"
-                            ) from None
-                        time.sleep(0.2)
+        said = False
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                pass
+            if held is not None:
+                waited["served"] = held()
+                if waited["served"] is not None:
+                    break
+            if not said:
+                held_by = describe_holder(read_holder(path), is_helper)
+                print(
+                    f"waiting for the model lock {path}, {held_by}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                said = True
+            if timeout is not None and time.monotonic() - start >= timeout:
+                held_by = describe_holder(read_holder(path), is_helper)
+                raise HelperError(
+                    f"gave up after {timeout:g}s waiting for the model "
+                    f"lock {path}, {held_by}"
+                )
+            time.sleep(0.2)
         waited["ms"] = int((time.monotonic() - start) * 1000)
+        if waited["served"] is not None:
+            yield waited
+            return
+        waited["fd"] = handle.fileno()
         try:
             write_holder(path, owner)
             yield waited
         finally:
             remove_holder(path)
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            if not waited.get("handed_over"):
+                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def cached_snapshot(model_id, revision):
@@ -301,30 +356,343 @@ def generate_one(loaded, image, prompt, max_new_tokens):
     return raw, int((time.monotonic() - start) * 1000)
 
 
-def extract(image, prompt, model_id, revision, max_new_tokens, batch_id=None, lock_timeout=None):
+def send_line(conn, obj):
+    conn.sendall(json.dumps(obj).encode() + b"\n")
+
+
+def read_line(conn):
+    """One JSON line from conn as an object, or None if it ended first or
+    held something else."""
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = conn.recv(65536)
+        if not chunk:
+            return None
+        data += chunk
+    try:
+        value = json.loads(data)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def start_server(lock_fd, model_id, revision, idle_seconds, batch_id):
+    """Start the model process, detached, with the held lock as lock_fd.
+
+    It runs sys.argv[0], not __file__, so a test stub that wraps this script
+    is what runs again. It gets its own session and none of this run's pipes,
+    so it outlives the run, a cancelled swamp and a killed one.
+    """
+    args = [
+        sys.executable,
+        os.path.abspath(sys.argv[0]),
+        "serve",
+        f"--model={model_id}",
+        f"--revision={revision}",
+        f"--idle-seconds={idle_seconds:g}",
+        f"--lock-fd={lock_fd}",
+    ]
+    if batch_id is not None:
+        args.append(f"--batch-id={batch_id}")
+    with open(serve_log_path(), "w") as log:
+        return subprocess.Popen(
+            args,
+            pass_fds=[lock_fd],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=log,
+        )
+
+
+def serve_one(conn, hello, loaded):
+    """Greet one connection and read the image it asks for; whether a read
+    ran. A peer that closes, stalls or sends something else gets nothing."""
+    conn.settimeout(10)
+    send_line(conn, hello)
+    request = read_line(conn)
+    if (
+        request is None
+        or not isinstance(request.get("image"), str)
+        or not isinstance(request.get("prompt"), str)
+        or not isinstance(request.get("maxNewTokens"), int)
+    ):
+        return False
+    conn.settimeout(None)
+    try:
+        raw, generate_ms = generate_one(
+            loaded, request["image"], request["prompt"], request["maxNewTokens"]
+        )
+        answer = {"rawOutput": raw, "generateMs": generate_ms}
+    except Exception as error:  # one bad image must not stop the model process
+        answer = {"error": f"{type(error).__name__}: {error}"}
+    try:
+        send_line(conn, answer)
+    except OSError:
+        pass  # the run that asked has gone; the read still counts
+    return True
+
+
+def serve(model_id, revision, idle_seconds, lock_fd, batch_id=None):
+    """The model process: hold the lock lock_fd for life, load the model, and
+    read one image per connection until idle_seconds pass with no read.
+
+    The idle length comes only from here, so no later run changes it. A
+    failure to bind or to load is left to raise: the traceback lands in
+    serve.log and the run that started this reports it.
+    """
+    lock = lock_path()
+    write_holder(lock, {"command": "serve", "batchId": batch_id})
+    path = socket_path()
+    path.unlink(missing_ok=True)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        mask = os.umask(0o177)
+        try:
+            listener.bind(str(path))
+        finally:
+            os.umask(mask)
+        listener.listen(64)
+        load_start = time.monotonic()
+        loaded = load_model(cached_snapshot(model_id, revision))
+        hello = {
+            "type": "hello",
+            "pid": os.getpid(),
+            "model": model_id,
+            "revision": revision,
+            "device": loaded.get("device"),
+            "dtype": loaded.get("dtype"),
+            "loadMs": int((time.monotonic() - load_start) * 1000),
+            "leaveModelLoadedSeconds": idle_seconds,
+        }
+        deadline = time.monotonic() + idle_seconds
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            listener.settimeout(left)
+            # Any error on one connection (a peer that closed before it was
+            # greeted, such as extract-batch's check or a cancelled run)
+            # ends that connection only: nothing but the idle period and
+            # stop may end this process.
+            try:
+                conn, _ = listener.accept()
+            except socket.timeout:
+                break
+            except OSError:
+                continue
+            try:
+                with conn:
+                    read = serve_one(conn, hello, loaded)
+            except OSError:
+                read = False
+            if read:
+                deadline = time.monotonic() + idle_seconds
+        print(
+            f"no read for {idle_seconds:g}s: releasing the model", file=sys.stderr, flush=True
+        )
+    finally:
+        listener.close()
+        path.unlink(missing_ok=True)
+        remove_holder(lock)
+        os.close(lock_fd)
+
+
+def ask_server(conn, request, model_id, revision, timeout=None, limit=None):
+    """Have the model process on conn read one image: (its hello, its answer).
+
+    Waits its turn, at most timeout seconds when given, for the hello; limit
+    is the whole wait the caller allowed, which giving up reports. A
+    model process with another model or revision is an error that says to run
+    stop. ServerGone means the model process ended before the hello.
+    """
+    with conn:
+        conn.settimeout(timeout)
+        try:
+            hello = read_line(conn)
+        except socket.timeout:
+            held_by = describe_holder(read_holder(lock_path()), is_helper_process)
+            raise HelperError(
+                f"gave up after {limit or timeout:g}s waiting for the model in memory, "
+                f"{held_by}"
+            ) from None
+        except OSError:
+            hello = None
+        if hello is None:
+            raise ServerGone()
+        pid = hello.get("pid")
+        if (hello.get("model"), hello.get("revision")) != (model_id, revision):
+            raise HelperError(
+                f"model {hello.get('model')}@{hello.get('revision')} is in memory "
+                f"(pid {pid}), left by an extract run with leaveModelLoadedSeconds; "
+                f"this run asked for {model_id}@{revision}. Run the stop method to "
+                "remove the model in memory, then run again"
+            )
+        conn.settimeout(None)
+        try:
+            send_line(conn, request)
+            answer = read_line(conn)
+        except OSError:
+            answer = None
+        if answer is None:
+            raise HelperError(f"the model process (pid {pid}) stopped before it answered")
+        if isinstance(answer.get("error"), str):
+            raise HelperError(answer["error"])
+        return hello, answer
+
+
+def serve_log_tail(lines=20):
+    try:
+        text = serve_log_path().read_text(errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(text.splitlines()[-lines:])
+
+
+def extract(
+    image,
+    prompt,
+    model_id,
+    revision,
+    max_new_tokens,
+    batch_id=None,
+    lock_timeout=None,
+    leave_loaded=0,
+):
     if not Path(image).is_file():
         raise HelperError(f"image not found: {image}")
-    path = cached_snapshot(model_id, revision)
+    try:
+        path = cached_snapshot(model_id, revision)
+    except HelperError:
+        # With a model in memory, a model or revision that is not installed
+        # must get the error that names stop, which only the model process's
+        # hello can give; with none, this error stands.
+        probe = connect_server()
+        if probe is None:
+            raise
+        probe.close()
+        path = None
 
     owner = {"command": "extract", "batchId": batch_id}
-    with model_lock(lock_path(), owner, lock_timeout) as waited:
-        load_start = time.monotonic()
-        loaded = load_model(path)
-        load_ms = int((time.monotonic() - load_start) * 1000)
-        raw, generate_ms = generate_one(loaded, image, prompt, max_new_tokens)
+    request = {"image": image, "prompt": prompt, "maxNewTokens": max_new_tokens}
+    start = time.monotonic()
 
-    return {
-        "model": model_id,
-        "revision": revision,
-        "device": loaded["device"],
-        "dtype": loaded["dtype"],
-        "prompt": prompt,
-        "rawOutput": raw,
-        "parsed": parse_model_json(raw),
-        "lockWaitMs": waited["ms"],
-        "loadMs": load_ms,
-        "generateMs": generate_ms,
-    }
+    def left():
+        if lock_timeout is None:
+            return None
+        return max(lock_timeout - (time.monotonic() - start), 0.001)
+
+    def result(device, dtype, raw, lock_wait_ms, load_ms, generate_ms):
+        return {
+            "model": model_id,
+            "revision": revision,
+            "device": device,
+            "dtype": dtype,
+            "prompt": prompt,
+            "rawOutput": raw,
+            "parsed": parse_model_json(raw),
+            "lockWaitMs": lock_wait_ms,
+            "loadMs": load_ms,
+            "generateMs": generate_ms,
+        }
+
+    def served(hello, answer, lock_wait_ms, load_ms, in_memory):
+        """The result of a read the model process did. Only these results
+        say whether the model was in memory; a run that loads the model
+        itself keeps the ten keys it always had."""
+        return {
+            **result(
+                hello.get("device"),
+                hello.get("dtype"),
+                answer.get("rawOutput"),
+                lock_wait_ms,
+                load_ms,
+                answer.get("generateMs"),
+            ),
+            "modelInMemory": in_memory,
+        }
+
+    while True:
+        with model_lock(lock_path(), owner, left(), connect_server) as waited:
+            if waited["served"] is not None:
+                # A model process holds the lock: it reads the image.
+                print("using the model in memory", file=sys.stderr, flush=True)
+                try:
+                    hello, answer = ask_server(
+                        waited["served"], request, model_id, revision, left(), lock_timeout
+                    )
+                except ServerGone:
+                    continue  # it ended as this run arrived: take the lock
+                lock_wait_ms = int((time.monotonic() - start) * 1000)
+                if leave_loaded and hello.get("leaveModelLoadedSeconds") != leave_loaded:
+                    print(
+                        f"the model stays in memory for "
+                        f"{hello.get('leaveModelLoadedSeconds'):g}s after the last read, "
+                        f"as the run that loaded it set (pid {hello.get('pid')})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                return served(hello, answer, lock_wait_ms, 0, True)
+            if path is None:
+                path = cached_snapshot(model_id, revision)
+            if leave_loaded > 0:
+                # Hand the lock to a model process that outlives this run.
+                server = start_server(waited["fd"], model_id, revision, leave_loaded, batch_id)
+                waited["handed_over"] = True
+                # Name it as the holder at once, so stop finds it before it
+                # has written its own record.
+                write_holder(
+                    lock_path(),
+                    {
+                        "pid": server.pid,
+                        "parentPid": os.getpid(),
+                        "command": "serve",
+                        "batchId": batch_id,
+                    },
+                )
+                print(
+                    f"started the model process pid {server.pid}; it keeps the model in "
+                    f"memory for {leave_loaded:g}s after the last read; its log is "
+                    f"{serve_log_path()}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                while (conn := connect_server()) is None:
+                    if server.poll() is not None:
+                        raise HelperError(
+                            f"the model process exited ({server.returncode}) before it "
+                            f"listened:\n{serve_log_tail()}"
+                        )
+                    time.sleep(0.05)
+                try:
+                    hello, answer = ask_server(conn, request, model_id, revision)
+                except ServerGone:
+                    raise HelperError(
+                        f"the model process stopped before it loaded the model:\n"
+                        f"{serve_log_tail()}"
+                    ) from None
+                return served(hello, answer, waited["ms"], hello.get("loadMs"), False)
+            load_start = time.monotonic()
+            loaded = load_model(path)
+            load_ms = int((time.monotonic() - load_start) * 1000)
+            raw, generate_ms = generate_one(loaded, image, prompt, max_new_tokens)
+            return result(
+                loaded["device"], loaded["dtype"], raw, waited["ms"], load_ms, generate_ms
+            )
+
+
+def refuse_model_in_memory():
+    """Raise if a model process is listening; extract-batch never uses one."""
+    conn = connect_server()
+    if conn is None:
+        return None
+    conn.close()
+    held_by = describe_holder(read_holder(lock_path()), is_helper_process)
+    raise HelperError(
+        f"a model is in memory ({held_by}), left by an extract run with "
+        "leaveModelLoadedSeconds. extractBatch does not use it and will not load a "
+        "second model. Run the stop method to remove it"
+    )
 
 
 def read_requests(text):
@@ -360,7 +728,7 @@ def extract_batch(requests, model_id, revision, emit, batch_id=None, lock_timeou
     path = cached_snapshot(model_id, revision)
 
     owner = {"command": "extract-batch", "batchId": batch_id}
-    with model_lock(lock_path(), owner, lock_timeout) as waited:
+    with model_lock(lock_path(), owner, lock_timeout, refuse_model_in_memory) as waited:
         load_start = time.monotonic()
         loaded = load_model(path)
         emit(
@@ -439,10 +807,18 @@ def build_parser():
     e.add_argument("--model", default=DEFAULT_MODEL)
     e.add_argument("--revision", default=DEFAULT_REVISION)
     e.add_argument("--max-new-tokens", type=int, default=1024)
+    e.add_argument("--leave-model-loaded", type=float, default=0)
 
     b = sub.add_parser("extract-batch")
     b.add_argument("--model", default=DEFAULT_MODEL)
     b.add_argument("--revision", default=DEFAULT_REVISION)
+
+    s = sub.add_parser("serve")
+    s.add_argument("--model", default=DEFAULT_MODEL)
+    s.add_argument("--revision", default=DEFAULT_REVISION)
+    s.add_argument("--idle-seconds", type=float, required=True)
+    s.add_argument("--lock-fd", type=int, required=True)
+    s.add_argument("--batch-id")
 
     for command in (e, b):
         command.add_argument("--batch-id")
@@ -457,6 +833,11 @@ def main(argv=None):
     requests_line = sys.stdin.buffer.readline() if args.command == "extract-batch" else b""
     if args.watch_stdin:
         exit_when_stdin_closes()
+    if args.command == "serve":
+        # Outside the try: its stdout is /dev/null, so an error must reach
+        # serve.log as a traceback, where the run that started it reads it.
+        serve(args.model, args.revision, args.idle_seconds, args.lock_fd, args.batch_id)
+        return 0
     try:
         if args.command == "install":
             result = install(args.model, args.revision)
@@ -480,6 +861,7 @@ def main(argv=None):
                 args.max_new_tokens,
                 args.batch_id,
                 args.lock_timeout,
+                args.leave_model_loaded,
             )
     except HelperError as error:
         json.dump({"error": str(error)}, sys.stdout)

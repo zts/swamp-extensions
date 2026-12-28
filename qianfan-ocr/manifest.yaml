@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@zts/qianfan-ocr"
-version: "2026.11.10.1"
+version: "2026.12.28.1"
 license: MIT
 repository: https://github.com/zts/swamp-extensions
 description: >-
@@ -8,10 +8,13 @@ description: >-
   read text or structured details from an image, with a prompt you give.
   install builds the Python environment with uv and downloads the model at a
   pinned revision ahead of time; extract reads one image and never downloads,
-  so a run never stalls on a multi-GB fetch; extractBatch reads many images
-  with one load of the model. Runs on Apple silicon (MPS),
-  CUDA or CPU, and takes turns on the model across the machine; the helper
-  exits when swamp does, and stop stops one left holding the model. Needs uv.
+  so a run never stalls on a multi-GB fetch. With leaveModelLoadedSeconds,
+  extract keeps the model in memory for that many seconds after the last
+  read, so separate runs share one load; extractBatch, which reads many
+  images in one run, is deprecated. Runs on Apple silicon (MPS), CUDA or CPU,
+  and takes turns on the model across the machine; the helper exits when
+  swamp does, unless a run asked to leave the model loaded, and stop stops
+  whatever is left holding the model. Needs uv.
 paths:
   base: manifest
 behaviors:
