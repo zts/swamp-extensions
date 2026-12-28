@@ -21,6 +21,7 @@ binaries:
   - helper/qianfan_ocr.py.lock
 additionalFiles:
   - README.md
+  - REFERENCE.md
   - LICENSE.txt
 platforms:
   - darwin-aarch64
