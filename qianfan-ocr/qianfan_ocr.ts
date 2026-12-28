@@ -2,8 +2,10 @@
  * Runs the Qianfan-OCR vision-language model locally on images, through a
  * Python helper that uv runs, so torch and transformers stay out of Deno.
  * install builds the helper's environment and downloads the model; extract
- * reads one image and extractBatch many with one model load, and neither
- * ever downloads; stop stops a helper that outlived the run that started it.
+ * reads one image, and with leaveModelLoadedSeconds leaves the model in
+ * memory for later runs to use; extractBatch, which is deprecated, reads many
+ * with one model load; neither ever downloads. stop stops the helper that
+ * holds the model: one left in memory, or one that outlived its run.
  *
  * @module
  */
@@ -68,6 +70,9 @@ const ExtractArgsSchema = z.object({
     "Name of the ocr resource, after ocr-; default the image file's stem",
   ),
   lockTimeoutSeconds,
+  leaveModelLoadedSeconds: z.number().min(0).default(0).describe(
+    "Keep the model in memory for this many seconds after the last read, for later extract runs on this machine to use; 0 unloads it when the run ends; ignored when a model is already in memory",
+  ),
 });
 
 const ExtractBatchArgsSchema = z.object({
@@ -107,6 +112,9 @@ const OcrSchema = z.object({
   lockWaitMs: z.number().describe("Time spent waiting for another run's turn"),
   loadMs: z.number(),
   generateMs: z.number(),
+  modelInMemory: z.boolean().describe(
+    "true when the run used a model already in memory; false when it loaded the model",
+  ),
   extractedAt: z.string(),
 });
 
@@ -218,6 +226,11 @@ function lockTimeoutArgs(seconds?: number): string[] {
   return seconds === undefined ? [] : [`--lock-timeout=${seconds}`];
 }
 
+/** The helper's --leave-model-loaded, only when the model is to stay. */
+function leaveModelLoadedArgs(seconds: number): string[] {
+  return seconds > 0 ? [`--leave-model-loaded=${seconds}`] : [];
+}
+
 async function isFile(path: string): Promise<boolean> {
   try {
     return (await Deno.stat(path)).isFile;
@@ -229,7 +242,7 @@ async function isFile(path: string): Promise<boolean> {
 /** The @zts/qianfan-ocr behavior. */
 export const behavior = {
   type: "@zts/qianfan-ocr",
-  version: "2026.11.10.1",
+  version: "2026.12.28.1",
   globalArguments: GlobalArgsSchema,
   upgrades: [
     {
@@ -253,6 +266,12 @@ export const behavior = {
       toVersion: "2026.11.10.1",
       description:
         "Logs each redraw of a progress bar as its own line and leaves download bars out of install's log; no global argument changes",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.28.1",
+      description:
+        "Adds leaveModelLoadedSeconds to extract and modelInMemory to ocr; deprecates extractBatch; no global argument changes",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -336,7 +355,7 @@ export const behavior = {
     },
     extract: {
       description:
-        "Read one image with the model and a prompt; never downloads (run install first)",
+        "Read one image with the model and a prompt; never downloads (run install first). With leaveModelLoadedSeconds the model stays in memory after the run, and later runs use it instead of loading it again",
       arguments: ExtractArgsSchema,
       execute: async (
         args: z.input<typeof ExtractArgsSchema>,
@@ -365,6 +384,7 @@ export const behavior = {
             `--max-new-tokens=${a.maxNewTokens}`,
             `--batch-id=${name}`,
             ...lockTimeoutArgs(a.lockTimeoutSeconds),
+            ...leaveModelLoadedArgs(a.leaveModelLoadedSeconds),
           ],
           { offline: true, onStderr: logHelper(context) },
         );
@@ -388,11 +408,13 @@ export const behavior = {
             lockWaitMs: result.lockWaitMs,
             loadMs: result.loadMs,
             generateMs: result.generateMs,
+            // The helper leaves the key out when it loaded the model itself.
+            modelInMemory: result.modelInMemory === true,
             extractedAt: new Date().toISOString(),
           }),
         );
         context.logger.info(
-          "Wrote {name} on {device}: waited {lockWaitMs}ms, loaded in {loadMs}ms, generated in {generateMs}ms, parsed JSON: {parsedOk}",
+          "Wrote {name} on {device}: waited {lockWaitMs}ms, loaded in {loadMs}ms, generated in {generateMs}ms, parsed JSON: {parsedOk}, model was in memory: {modelInMemory}",
           {
             name: handle.name,
             device: result.device,
@@ -400,6 +422,7 @@ export const behavior = {
             loadMs: result.loadMs,
             generateMs: result.generateMs,
             parsedOk: parsed !== null,
+            modelInMemory: result.modelInMemory === true,
           },
         );
         return { dataHandles: [handle] };
@@ -407,7 +430,7 @@ export const behavior = {
     },
     extractBatch: {
       description:
-        "Read many images with one load of the model; never downloads (run install first)",
+        "Deprecated: use extract with leaveModelLoadedSeconds. Read many images with one load of the model; never downloads (run install first); fails if an extract run left a model in memory",
       arguments: ExtractBatchArgsSchema,
       execute: async (
         args: z.input<typeof ExtractBatchArgsSchema>,
@@ -518,6 +541,7 @@ export const behavior = {
               lockWaitMs: start?.lockWaitMs,
               loadMs: start?.loadMs,
               generateMs: line.generateMs,
+              modelInMemory: false,
               extractedAt: new Date().toISOString(),
             });
             // Only a helper bug gets here; failing would strand the records
@@ -605,7 +629,7 @@ export const behavior = {
     },
     stop: {
       description:
-        "Stop the helper holding the model lock, e.g. one left running after swamp died",
+        "Stop the helper holding the model lock: a model left in memory by leaveModelLoadedSeconds, or a helper left running after swamp died",
       arguments: StopArgsSchema,
       execute: async (
         _args: z.input<typeof StopArgsSchema>,

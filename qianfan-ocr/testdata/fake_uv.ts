@@ -10,9 +10,9 @@
 //   FAKE_UV_ENV     "present" (default) | "absent": what python find prints
 //   FAKE_UV_RUN     "ok" (default) | "uv-fail" | "helper-error" | "crash" |
 //                   "garbage" | "hang" | "lines-then-crash" | "torn" |
-//                   "hold" | "orphan" | "progress" | "progress-then-crash":
-//                   how run behaves. "progress" draws a bar the way tqdm
-//                   does, each redraw after its \r and the last ended by \n,
+//                   "hold" | "orphan" | "progress" | "progress-then-crash" |
+//                   "helper": how run behaves. "progress" draws a bar the
+//                   way tqdm does, each redraw after its \r and the last ended by \n,
 //                   in writes that reach the reader apart, then ends a line
 //                   with a \r and a \n written apart; "progress-then-crash"
 //                   draws the same bar, then dies. "hold" waits for
@@ -21,6 +21,12 @@
 //                   that outlived uv would. Both write FAKE_UV_PIDFILE (the
 //                   waiting process's pid) and, once stdin closed,
 //                   FAKE_UV_PIDFILE.eof
+//                   "helper" runs `python3 $FAKE_UV_HELPER` with the
+//                   arguments that follow `--script <script>`, on this
+//                   process's own stdin, stdout and stderr, and exits with
+//                   its exit code: a real helper, without uv. The fake reads
+//                   nothing from stdin in this mode, so requests is null
+//   FAKE_UV_HELPER  the Python script "helper" runs
 //   FAKE_UV_STDOUT  what run prints on "ok", "lines-then-crash" and "torn"
 //                   (one JSON object, or JSON lines); "lines-then-crash"
 //                   then dies, and "torn" then dies mid-line
@@ -37,7 +43,11 @@ async function readLine(): Promise<string> {
   return new TextDecoder().decode(new Uint8Array(bytes));
 }
 
-const requestsLine = args.includes("extract-batch") ? await readLine() : null;
+const mode = env("FAKE_UV_RUN") ?? "ok";
+// In "helper" mode stdin is the helper's to read.
+const requestsLine = args.includes("extract-batch") && mode !== "helper"
+  ? await readLine()
+  : null;
 const calls = env("FAKE_UV_CALLS");
 if (calls) {
   await Deno.writeTextFile(
@@ -72,7 +82,20 @@ if (args[0] !== "run") {
   Deno.exit(2);
 }
 
-switch (env("FAKE_UV_RUN") ?? "ok") {
+switch (mode) {
+  case "helper": {
+    const { code } = await new Deno.Command("python3", {
+      args: [
+        env("FAKE_UV_HELPER")!,
+        ...args.slice(args.indexOf("--script") + 2),
+      ],
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+    }).spawn().status;
+    Deno.exit(code);
+    break;
+  }
   case "ok":
     err(`${STARTED}\nloading model\n`);
     out(`${env("FAKE_UV_STDOUT") ?? "{}"}\n`);

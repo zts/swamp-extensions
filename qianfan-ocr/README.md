@@ -83,16 +83,49 @@ swamp behavior run ocr extract \
 The `ocr` resource keeps the prompt and the full answer in the swamp datastore.
 If you read a personal document, its personal data stays in the datastore.
 
+## Keep the model in memory
+
+The load of the model takes most of the time of an `extract`. To read many
+images in separate runs with one load of the model, give
+`leaveModelLoadedSeconds` to `extract`:
+
+```sh
+swamp behavior run ocr extract \
+  --input imagePath=scans/page-1.png \
+  --input 'prompt=Transcribe all the text in this image.' \
+  --input leaveModelLoadedSeconds=120
+```
+
+The value is a number of seconds. The default is 0. With a value more than 0,
+the model stays in memory after the run ends. A subsequent `extract` on the same
+machine uses the model in memory and does not load the model again. The
+`modelInMemory` field of its `ocr` resource is then true.
+
+A run with a value more than 0 leaves a process on the machine. The process
+holds the model and uses about 10GB of memory. It stays if you cancel the run,
+and it stays if swamp stops. The process stops when that number of seconds go by
+after the last read of an image. To stop the process immediately, run `stop`:
+
+```sh
+swamp behavior run ocr stop
+```
+
+For all the rules, see
+[leaveModelLoadedSeconds](REFERENCE.md#leavemodelloadedseconds).
+
 ## More in the reference
 
 [REFERENCE.md](REFERENCE.md) is the reference for the extension. It has these
 sections:
 
-- [extractBatch](REFERENCE.md#extractbatch) reads many images with one load of
-  the model.
+- [leaveModelLoadedSeconds](REFERENCE.md#leavemodelloadedseconds) keeps the
+  model in memory between runs of `extract`.
+- [extractBatch](REFERENCE.md#extractbatch-deprecated) reads many images with
+  one load of the model. `extractBatch` is deprecated.
 - [The model lock and lockTimeoutSeconds](REFERENCE.md#the-model-lock-and-locktimeoutseconds)
   sets a limit on the wait for the model.
-- [stop](REFERENCE.md#stop) stops a helper that continues to run.
+- [stop](REFERENCE.md#stop) stops a model in memory, or a helper that continues
+  to run.
 - [Arguments](REFERENCE.md#arguments) gives the global arguments, and the
   section of each method gives all the fields of its resource.
 - [What a run does when it fails or stops](REFERENCE.md#what-a-run-does-when-it-fails-or-stops)
