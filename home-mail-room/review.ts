@@ -325,7 +325,7 @@ export async function runFilerMethod(
 /** The @zts/home-mail-room/review behavior. */
 export const behavior = {
   type: "@zts/home-mail-room/review",
-  version: "2026.11.07.1",
+  version: "2026.12.29.1",
   globalArguments: GlobalArgsSchema,
   // Instances made before the first release, at 2026.11.06.1.
   upgrades: [
@@ -333,6 +333,12 @@ export const behavior = {
       toVersion: "2026.11.07.1",
       description:
         "Refuses other hosts and origins and non-JSON POSTs; no global argument changes",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.29.1",
+      description:
+        "No change to the review behavior; no global argument changes",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],

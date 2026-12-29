@@ -42,68 +42,67 @@ interface Stored {
   attributes: Record<string, unknown>;
 }
 
-type Outcome = "ok" | "error" | "notRun";
+type Outcome = "ok" | "error" | "stopped";
 
 /**
- * A fake @zts/qianfan-ocr extractBatch. Records are named as qianfan names
- * them (ocr-<item name>, batch-<batch name>). Item names end in -page for a
- * whole-page read, so answers can differ between the two reads.
+ * A fake @zts/qianfan-ocr extract. Each call reads one image and writes its
+ * record as qianfan names it (ocr-<name>). Names end in -page for a
+ * whole-page read, so answers can differ between the two reads. The fake
+ * keeps whether a model is in memory, as the real one does, and counts loads.
  */
 function fakeQianfan(options: {
-  /** The parsed answer for an item; null for an answer with no JSON. */
+  /** The parsed answer for an image; null for an answer with no JSON. */
   answer?: (name: string) => Record<string, unknown> | null;
-  /** Each item's outcome, by name; default ok. */
+  /** Each image's outcome, by name; default ok. */
   outcome?: (name: string) => Outcome;
-  /** runModel fails before any item, so nothing is written. */
+  /** Every call fails before it reaches the model, so nothing is written. */
   fail?: string;
 } = {}) {
   const stored: Stored[] = [];
-  let batches = 0;
+  let inMemory = false;
+  let loads = 0;
   const runModel = (call: RunModelCall) => {
     if (options.fail) return { ok: false, error: { message: options.fail } };
-    batches++;
     const args = call.arguments!;
-    const items = args.items as { imagePath: string; name: string }[];
-    const handles: Record<string, unknown>[] = [];
-    const outcomes = items.map((item) => {
-      const status = options.outcome?.(item.name) ?? "ok";
-      if (status !== "ok") {
-        return {
-          status,
-          record: null,
-          recordVersion: null,
-          error: status === "error" ? "the model failed" : null,
-        };
-      }
-      const parsed = options.answer ? options.answer(item.name) : PARSED;
-      stored.push({
-        modelName: call.definition!,
-        name: `ocr-${item.name}`,
-        version: 3,
-        attributes: {
-          parsed,
-          rawOutput: parsed ? JSON.stringify(parsed) : "I cannot read this",
-          model: "baidu/Qianfan-OCR",
-          revision: "abc",
-          device: "mps",
-        },
-      });
-      handles.push({ name: `ocr-${item.name}`, specName: "ocr", version: 3 });
+    const name = args.name as string;
+    const loaded = !inMemory;
+    if (loaded) loads++;
+    inMemory = Number(args.leaveModelLoadedSeconds ?? 0) > 0;
+    const status = options.outcome?.(name) ?? "ok";
+    if (status === "stopped") {
+      inMemory = false;
       return {
-        status,
-        record: `ocr-${item.name}`,
-        recordVersion: 3,
-        error: null,
+        ok: false,
+        error: {
+          message: "the model process (pid 1) stopped before it answered",
+        },
       };
-    });
+    }
+    if (status === "error") {
+      return {
+        ok: false,
+        error: { message: "RuntimeError: the model failed" },
+      };
+    }
+    const parsed = options.answer ? options.answer(name) : PARSED;
     stored.push({
       modelName: call.definition!,
-      name: `batch-${args.name}`,
-      version: 1,
-      attributes: { items: outcomes, loadMs: 14000, error: null },
+      name: `ocr-${name}`,
+      version: 3,
+      attributes: {
+        parsed,
+        rawOutput: parsed ? JSON.stringify(parsed) : "I cannot read this",
+        model: "baidu/Qianfan-OCR",
+        revision: "abc",
+        device: "mps",
+        loadMs: loaded ? 14000 : 0,
+        modelInMemory: !loaded,
+      },
     });
-    handles.push({ name: `batch-${args.name}`, specName: "batch", version: 1 });
-    return { ok: true, resources: handles };
+    return {
+      ok: true,
+      resources: [{ name: `ocr-${name}`, specName: "ocr", version: 3 }],
+    };
   };
   const queryData = (predicate: string) => {
     const model = /modelName == "([^"]*)"/.exec(predicate)?.[1];
@@ -114,7 +113,7 @@ function fakeQianfan(options: {
       (version === undefined || r.version === Number(version))
     );
   };
-  return { runModel, queryData, batches: () => batches };
+  return { runModel, queryData, loads: () => loads };
 }
 
 async function withRepo(body: (repoDir: string) => Promise<void>) {
@@ -190,12 +189,15 @@ async function scan(
   const summary = resources.find((r) => r.specName === "scanBatch")!
     .data as {
       letters: Record<string, unknown>[];
+      batches: unknown[];
+      loadMs: number | null;
       error: string | null;
     };
   return {
     error,
     summary,
-    calls: calls.filter((c) => c.method === "extractBatch"),
+    calls: calls.filter((c) => c.method === "extract"),
+    allCalls: calls,
     details: resources.filter((r) => r.specName === "details"),
     files: test.getWrittenFiles(),
     logs: test.getLogs().map((l) => JSON.stringify(l)).join("\n"),
@@ -235,7 +237,7 @@ Deno.test("listIncoming splits Incoming into batches, leaving what maxBatches ex
   });
 });
 
-Deno.test("scanBatch reads a letter's top with one extractBatch, records it by content and moves it to ReadyToFile", async () => {
+Deno.test("scanBatch reads a letter's top with one extract, records it by content and moves it to ReadyToFile", async () => {
   await withRepo(async (repoDir) => {
     await Deno.writeFile(incoming(repoDir, "Water Bill.pdf"), SAMPLE);
     const { error, summary, calls, details, files } = await scan(repoDir);
@@ -243,8 +245,7 @@ Deno.test("scanBatch reads a letter's top with one extractBatch, records it by c
     assertEquals(error, null);
     assertEquals(calls.length, 1);
     assertEquals(calls[0].definition, "qianfan-ocr");
-    const items = calls[0].arguments?.items as Record<string, unknown>[];
-    assertEquals(items.map((i) => [i.name, i.prompt]), [[
+    assertEquals(calls.map((c) => [c.arguments?.name, c.arguments?.prompt]), [[
       SHORT,
       DEFAULT_PROMPT,
     ]]);
@@ -298,7 +299,7 @@ Deno.test("scanBatch records a long, narrow page as a receipt, whatever the mode
   });
 });
 
-Deno.test("scanBatch reads the whole page of a letter whose top showed no sender, with a second extractBatch", async () => {
+Deno.test("scanBatch reads the whole page of a letter whose top showed no sender, with a second extract", async () => {
   await withRepo(async (repoDir) => {
     await Deno.writeFile(incoming(repoDir, "a.pdf"), SAMPLE);
     const q = fakeQianfan({
@@ -308,8 +309,7 @@ Deno.test("scanBatch reads the whole page of a letter whose top showed no sender
     const { summary, calls, details } = await scan(repoDir, q);
 
     assertEquals(calls.length, 2);
-    const second = calls[1].arguments?.items as Record<string, unknown>[];
-    assertEquals(second.map((i) => i.name), [`${SHORT}-page`]);
+    assertEquals(calls[1].arguments?.name, `${SHORT}-page`);
     const d = details[0].data as Record<string, unknown>;
     assertEquals(d.sender, "Fenwick Valley Water");
     assertEquals(d.fraction, 1);
@@ -379,7 +379,7 @@ Deno.test("scanBatch moves a letter the model failed on twice to Failed", async 
     );
     assertEquals(calls.length, 2);
     assertEquals(summary.letters[0].status, "unreadable");
-    assertEquals(summary.letters[0].error, "the model failed");
+    assertEquals(summary.letters[0].error, "RuntimeError: the model failed");
     assertEquals(await exists(`${repoDir}/Inbound/Failed/a.pdf`), true);
   });
 });
@@ -396,6 +396,120 @@ Deno.test("scanBatch leaves letters in Incoming and fails, after recording why, 
       "swamp behavior create @zts/qianfan-ocr",
     );
     assertStringIncludes(summary.error!, "no such behavior");
+    assertEquals(summary.letters[0].status, "notRun");
+    assertEquals(await exists(incoming(repoDir, "a.pdf")), true);
+  });
+});
+
+/** Three different letters: the sample, and two blank pages. */
+async function threeLetters(repoDir: string) {
+  await Deno.writeFile(incoming(repoDir, "a.pdf"), SAMPLE);
+  await Deno.writeFile(incoming(repoDir, "b.pdf"), blankPdf(595, 842));
+  await Deno.writeFile(incoming(repoDir, "c.pdf"), blankPdf(612, 792));
+}
+
+Deno.test("scanBatch reads a batch with one load of the model and leaves it in memory for 90 seconds", async () => {
+  await withRepo(async (repoDir) => {
+    await threeLetters(repoDir);
+    const q = fakeQianfan({
+      answer: (name) => name === SHORT ? { ...PARSED, sender: null } : PARSED,
+    });
+    const { error, summary, calls, allCalls } = await scan(repoDir, q);
+
+    assertEquals(error, null);
+    assertEquals(calls.length, 4);
+    assertEquals(
+      calls.map((c) => c.arguments?.leaveModelLoadedSeconds),
+      [90, 90, 90, 90],
+    );
+    // No stop, and nothing else: the model frees itself.
+    assertEquals(allCalls.map((c) => c.method), [
+      "extract",
+      "extract",
+      "extract",
+      "extract",
+    ]);
+    assertEquals(q.loads(), 1);
+    assertEquals(summary.letters.map((l) => l.status), [
+      "read",
+      "read",
+      "read",
+    ]);
+    assertEquals(summary.batches, []);
+    assertEquals(summary.loadMs, 14000);
+  });
+});
+
+Deno.test("scanBatch fails and says to update @zts/qianfan-ocr when the installed one is older than 2026.12.28.1", async () => {
+  await withRepo(async (repoDir) => {
+    await Deno.writeFile(incoming(repoDir, "a.pdf"), SAMPLE);
+    await Deno.writeFile(incoming(repoDir, "b.pdf"), blankPdf(595, 842));
+    const { error, summary, calls } = await scan(
+      repoDir,
+      fakeQianfan({
+        fail:
+          "Unknown argument(s): leaveModelLoadedSeconds. Valid arguments are: imagePath, prompt, maxNewTokens, model, revision, name, lockTimeoutSeconds, uvPath, hfHome",
+      }),
+    );
+    for (const text of [error!.message, summary.error!]) {
+      assertStringIncludes(text, "2026.12.28.1");
+      assertStringIncludes(text, "swamp extension update @zts/qianfan-ocr");
+    }
+    assertEquals(calls.length, 1);
+    assertEquals(summary.letters.map((l) => l.status), ["notRun", "notRun"]);
+    assertEquals(await exists(incoming(repoDir, "a.pdf")), true);
+    assertEquals(await exists(incoming(repoDir, "b.pdf")), true);
+  });
+});
+
+Deno.test("scanBatch goes on to the next letter when the model fails on one", async () => {
+  await withRepo(async (repoDir) => {
+    await Deno.writeFile(incoming(repoDir, "a.pdf"), SAMPLE);
+    await Deno.writeFile(incoming(repoDir, "b.pdf"), blankPdf(595, 842));
+    const q = fakeQianfan({
+      outcome: (name) => name.startsWith(SHORT) ? "error" : "ok",
+    });
+    const { error, summary } = await scan(repoDir, q);
+    assertEquals(error, null);
+    assertEquals(summary.letters.map((l) => l.status), ["unreadable", "read"]);
+    assertEquals(await exists(`${repoDir}/Inbound/Failed/a.pdf`), true);
+    assertEquals(await exists(`${repoDir}/Inbound/ReadyToFile/b.pdf`), true);
+    assertEquals(q.loads(), 1);
+  });
+});
+
+Deno.test("scanBatch stops reading when the model stops part way, and leaves the letters it did not read in Incoming", async () => {
+  await withRepo(async (repoDir) => {
+    await threeLetters(repoDir);
+    let reads = 0;
+    // The second read is the top of the second letter.
+    const q = fakeQianfan({ outcome: () => ++reads === 2 ? "stopped" : "ok" });
+    const { error, summary, calls } = await scan(repoDir, q);
+    assertStringIncludes(error!.message, "stopped before it answered");
+    assertEquals(calls.length, 2);
+    assertEquals(summary.letters.map((l) => l.status), [
+      "read",
+      "notRun",
+      "notRun",
+    ]);
+    assertEquals(await exists(`${repoDir}/Inbound/ReadyToFile/a.pdf`), true);
+    assertEquals(await exists(incoming(repoDir, "b.pdf")), true);
+    assertEquals(await exists(incoming(repoDir, "c.pdf")), true);
+    assertEquals(q.loads(), 1);
+  });
+});
+
+Deno.test("scanBatch says to use a smaller batchSize when the batch needs more reads than swamp allows", async () => {
+  await withRepo(async (repoDir) => {
+    await Deno.writeFile(incoming(repoDir, "a.pdf"), SAMPLE);
+    const { error, summary } = await scan(
+      repoDir,
+      fakeQianfan({
+        fail:
+          "Maximum cross-behavior invocation count (100) exceeded in this execution. Reduce the number of runModel calls.",
+      }),
+    );
+    assertStringIncludes(error!.message, "batchSize of 50 or less");
     assertEquals(summary.letters[0].status, "notRun");
     assertEquals(await exists(incoming(repoDir, "a.pdf")), true);
   });
@@ -454,10 +568,7 @@ Deno.test("scanBatch reads two copies of a letter once and moves both", async ()
     await Deno.writeFile(incoming(repoDir, "a.pdf"), SAMPLE);
     await Deno.writeFile(incoming(repoDir, "b.pdf"), SAMPLE);
     const { summary, calls } = await scan(repoDir);
-    assertEquals(
-      (calls[0].arguments?.items as unknown[]).length,
-      1,
-    );
+    assertEquals(calls.length, 1);
     assertEquals(summary.letters.map((l) => l.status), ["read", "read"]);
     assertEquals(await exists(`${repoDir}/Inbound/ReadyToFile/a.pdf`), true);
     assertEquals(await exists(`${repoDir}/Inbound/ReadyToFile/b.pdf`), true);

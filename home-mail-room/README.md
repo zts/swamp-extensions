@@ -41,12 +41,14 @@ its file name, so:
 
 Everything `@zts/qianfan-ocr` needs: macOS on Apple silicon or Linux, uv, about
 10GB of disk for the model and about 10GB of memory to run it. The scanner needs
-`@zts/qianfan-ocr` 2026.11.03.1 or later, which has `extractBatch`. The
-dependency on it is deliberately not pinned: a pinned version installs exactly
-that one, and an older one already installed is kept either way, so check with
-`swamp extension list` and run `swamp extension update @zts/qianfan-ocr` if
-yours is older. The review page needs `swamp` on the `PATH` of the process that
-runs it.
+`@zts/qianfan-ocr` 2026.12.28.1 or later, which has the
+`leaveModelLoadedSeconds` argument of `extract`. With an older one the scan
+fails with an error that says to run `swamp extension update @zts/qianfan-ocr`.
+The dependency on it is deliberately not pinned: a pinned version installs
+exactly that one, and an older one already installed is kept either way, so
+check with `swamp extension list` and run
+`swamp extension update @zts/qianfan-ocr` if yours is older. The review page
+needs `swamp` on the `PATH` of the process that runs it.
 
 ## Setup
 
@@ -100,11 +102,15 @@ The run lists `Incoming` in batches, reads each batch in its own step, one at a
 time, and then files everything waiting in `ReadyToFile`, including letters
 earlier runs left there.
 
-For each batch, the scanner reads the top of every letter's first page with one
-`extractBatch`, then the whole first page of any letter whose top showed no
-sender or date, with a second one while the model is loaded. It writes what it
-read as `details-<short hash>` and the image it read from as
-`header-<short hash>`, then moves the letter:
+For each batch, the scanner reads the top of every letter's first page, one
+`extract` at a time, then the whole first page of any letter whose top showed no
+sender or date. The first read loads the model and the others use the model in
+memory. The model stays in memory (about 10GB) for 90 seconds after the last
+read, and then its process stops by itself;
+`swamp behavior run qianfan-ocr stop` frees the memory sooner. swamp allows 100
+reads in one step, so keep `batchSize` at 50 or less. It writes what it read as
+`details-<short hash>` and the image it read from as `header-<short hash>`, then
+moves the letter:
 
 | What happened                                  | Letter goes to                                       |
 | ---------------------------------------------- | ---------------------------------------------------- |

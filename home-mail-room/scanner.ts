@@ -6,8 +6,9 @@
  * listIncoming splits Incoming into batches; scanBatch reads one batch with
  * one load of the model. It reads the top of each first page, then the whole
  * page of any letter whose sender or date the top did not show, while the
- * model is still loaded. A letter's details are written before it is moved,
- * so a run that stops between the two reads it again at worst.
+ * model is still loaded. The model stays in memory for 90 seconds after the
+ * last read. A letter's details are written before it is moved, so a run
+ * that stops between the two reads it again at worst.
  *
  * @module
  */
@@ -52,6 +53,9 @@ const SCRATCH = "home-mail-room-scan-";
  * card receipt: A4 is 1.41, US legal 1.65, an 80mm receipt usually over 1.8.
  */
 const RECEIPT_RATIO = 1.8;
+
+/** Seconds the model stays in memory after the scanner's last read. */
+const LEAVE_MODEL_LOADED_SECONDS = 90;
 
 /** Older than this, a batch's temp dir was left by a batch that was killed. */
 const STALE_MS = 24 * 60 * 60 * 1000;
@@ -170,7 +174,10 @@ const ScanBatchSchema = z.object({
     error: z.string().nullable(),
   })),
   batches: z.array(z.object({ name: z.string(), version: z.number() }))
-    .describe("The qianfan-ocr batch records the letters were read from"),
+    .describe(
+      "Always empty: the scanner reads each image with extract, which writes " +
+        "no batch record; each details record names its ocr record",
+    ),
   loadMs: z.number().nullable(),
   error: z.string().nullable().describe(
     "Why the model could not read the batch, if it could not",
@@ -269,16 +276,19 @@ function complete(ocr: Record<string, unknown>): boolean {
 /** Why a call to qianfan-ocr failed, and how to set it up. */
 function ocrFailure(ocrBehavior: string, error: { message: string }): string {
   const message = error.message.replace(/\.$/, "");
-  // swamp's runModel and workflow wordings for a method the type lacks.
-  if (
-    /unknown method 'extractBatch'|method 'extractBatch' not found/i.test(
-      message,
-    )
-  ) {
+  // swamp's wording for an argument the installed extract does not have.
+  if (/unknown argument[^:]*:[^.]*\bleaveModelLoadedSeconds\b/i.test(message)) {
     return `qianfan-ocr behavior '${ocrBehavior}' failed: ${message}. ` +
-      `The scanner needs @zts/qianfan-ocr 2026.11.03.1 or later: run ` +
-      `swamp extension pull @zts/qianfan-ocr, then ` +
+      `The scanner needs @zts/qianfan-ocr 2026.12.28.1 or later: run ` +
+      `swamp extension update @zts/qianfan-ocr, then ` +
       `swamp behavior run ${ocrBehavior} install`;
+  }
+  // swamp's limit of 100 runModel calls in one method run.
+  if (/invocation count \(\d+\) exceeded/i.test(message)) {
+    return `qianfan-ocr behavior '${ocrBehavior}' failed: ${message}. ` +
+      `The batch needs more reads than swamp allows in one step; the ` +
+      `letters not read stay in Incoming. List Incoming with a batchSize ` +
+      `of 50 or less`;
   }
   return `qianfan-ocr behavior '${ocrBehavior}' failed: ${message}. ` +
     `If it does not exist yet, create and install it: ` +
@@ -301,123 +311,84 @@ type Read =
   }
   | { status: "error"; error: string };
 
-/** One extractBatch: each image's read, by name; absent ones did not run. */
+/** One pass over a batch: each image's read, by name; absent ones did not run. */
 interface Extracted {
   reads: Map<string, Read>;
-  batch: { name: string; version: number } | null;
   loadMs: number | null;
   failure: string | null;
 }
 
-/** The newest version of a record, or undefined. */
-function latest<T extends { version?: number }>(records: T[]): T | undefined {
-  return records.reduce<T | undefined>(
-    (best, r) => (best && (best.version ?? 0) >= (r.version ?? 0) ? best : r),
-    undefined,
-  );
-}
+/**
+ * The model failed on this one image and its process still runs: the Python
+ * exception name the model process sends, or an image that is not there.
+ * Any other failure is the batch's. extract gives only a message, so this
+ * goes by its form: a per-image message worded another way leaves the letter
+ * in Incoming, and a batch-level message of this form would send each letter
+ * of the batch to Failed.
+ */
+const IMAGE_FAILURE = /^(?:[A-Z][A-Za-z0-9_]*|image not found): /;
 
-/** Read images with one extractBatch call: one load of the model. */
+/**
+ * Read images one extract at a time. The first loads the model, unless one
+ * is in memory; the others use the model in memory.
+ */
 async function extract(
   context: Context,
   ocrBehavior: string,
   images: Image[],
   prompt: string,
   maxNewTokens: number,
-  base: string,
 ): Promise<Extracted> {
-  const out: Extracted = {
-    reads: new Map(),
-    batch: null,
-    loadMs: null,
-    failure: null,
-  };
-  const result = await context.runModel({
-    definition: ocrBehavior,
-    method: "extractBatch",
-    arguments: {
-      items: images.map((i) => ({ imagePath: i.path, prompt, name: i.name })),
-      maxNewTokens,
-      // qianfan-ocr adds the batch- prefix.
-      name: base,
-    },
-  });
-  // extractBatch fails part way after writing its batch record, and
-  // runModel then returns no handles, so look it up by name.
-  const handle = result.ok
-    ? result.resources.find((r) => r.specName === "batch")
-    : undefined;
-  const records = !result.ok || handle
-    ? await context.queryData(
-      `modelName == "${ocrBehavior}" && name == "${
-        handle?.name ?? `batch-${base}`
-      }"` +
-        (handle?.version !== undefined
-          ? ` && version == ${handle.version}`
-          : ""),
-    ) as { name: string; version: number; attributes?: unknown }[]
-    : [];
-  const record = latest(records);
-  if (!record?.attributes) {
-    out.failure = result.ok
-      ? `qianfan-ocr behavior '${ocrBehavior}' wrote no batch record`
-      : ocrFailure(ocrBehavior, result.error);
-    return out;
-  }
-  const read = record.attributes as {
-    items: {
-      status: "ok" | "error" | "notRun";
-      record: string | null;
-      recordVersion: number | null;
-      error: string | null;
-    }[];
-    loadMs: number | null;
-    error: string | null;
-  };
-  out.batch = { name: record.name, version: record.version };
-  out.loadMs = read.loadMs ?? null;
-  if (read.error) {
-    out.failure =
-      `qianfan-ocr's batch ${record.name} failed part way: ${read.error}`;
-  } else if (!result.ok) {
-    out.failure = ocrFailure(ocrBehavior, result.error);
-  }
-  // Items are in the order sent; anything else is a qianfan bug, and
-  // guessing which letter an item belongs to would misfile it.
-  const mismatch =
-    `qianfan-ocr's batch ${record.name} does not match what was sent`;
-  if (read.items.length !== images.length) {
-    out.failure ??=
-      `${mismatch}: ${read.items.length} items for ${images.length} images`;
-  }
-  for (const [i, image] of images.entries()) {
-    const item = read.items[i];
-    if (!item || item.status === "notRun") continue;
-    if (item.status === "error") {
-      out.reads.set(image.name, {
-        status: "error",
-        error: item.error ?? "the model failed",
-      });
-      continue;
+  const out: Extracted = { reads: new Map(), loadMs: null, failure: null };
+  for (const image of images) {
+    const result = await context.runModel({
+      definition: ocrBehavior,
+      method: "extract",
+      arguments: {
+        imagePath: image.path,
+        prompt,
+        maxNewTokens,
+        name: image.name,
+        leaveModelLoadedSeconds: LEAVE_MODEL_LOADED_SECONDS,
+      },
+    });
+    if (!result.ok) {
+      if (IMAGE_FAILURE.test(result.error.message)) {
+        out.reads.set(image.name, {
+          status: "error",
+          error: result.error.message,
+        });
+        continue;
+      }
+      out.failure = ocrFailure(ocrBehavior, result.error);
+      break;
     }
-    if (item.record !== `ocr-${image.name}`) {
-      out.failure ??= `${mismatch}: ${image.name} got ${item.record}`;
-      continue;
+    const handle = result.resources.find((r) => r.specName === "ocr");
+    if (
+      !handle || handle.name !== `ocr-${image.name}` ||
+      handle.version === undefined
+    ) {
+      out.failure =
+        `qianfan-ocr behavior '${ocrBehavior}' wrote no ocr record for ${image.name}`;
+      break;
     }
-    // The version this batch wrote, never the latest.
+    // The version this call wrote, never the latest.
     const ocr = await context.queryData(
-      `modelName == "${ocrBehavior}" && name == "${item.record}" && version == ${item.recordVersion}`,
+      `modelName == "${ocrBehavior}" && name == "${handle.name}" && version == ${handle.version}`,
     ) as { attributes?: Record<string, unknown> }[];
     if (!ocr[0]?.attributes) {
-      out.failure ??=
-        `qianfan-ocr wrote ${item.record} version ${item.recordVersion}, but it is no longer there to read`;
-      continue;
+      out.failure =
+        `qianfan-ocr wrote ${handle.name} version ${handle.version}, but it is no longer there to read`;
+      break;
     }
     out.reads.set(image.name, {
       status: "ok",
       ocr: ocr[0].attributes,
-      record: { name: item.record, version: item.recordVersion! },
+      record: { name: handle.name, version: handle.version },
     });
+    if (out.loadMs === null && typeof ocr[0].attributes.loadMs === "number") {
+      out.loadMs = ocr[0].attributes.loadMs;
+    }
   }
   return out;
 }
@@ -480,13 +451,19 @@ function detailsFrom(
 /** The @zts/home-mail-room/scanner behavior. */
 export const behavior = {
   type: "@zts/home-mail-room/scanner",
-  version: "2026.11.07.1",
+  version: "2026.12.29.1",
   globalArguments: GlobalArgsSchema,
   // Instances made before the first release, at 2026.11.06.1.
   upgrades: [
     {
       toVersion: "2026.11.07.1",
       description: "First published release; no global argument changes",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.29.1",
+      description:
+        "Reads each image with extract and leaveModelLoadedSeconds; needs @zts/qianfan-ocr 2026.12.28.1 or later; no global argument changes",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -677,15 +654,17 @@ export const behavior = {
             }
             return images;
           };
-          const read = async (images: Map<string, Image>, suffix: string) => {
-            if (images.size === 0) return new Map<string, Read>();
+          const read = async (images: Map<string, Image>) => {
+            // No call after the model stopped.
+            if (images.size === 0 || extracted.some((e) => e.failure)) {
+              return new Map<string, Read>();
+            }
             const result = await extract(
               context,
               g.ocrBehavior,
               [...images.values()],
               prompt,
               a.maxNewTokens,
-              `${a.list}-${a.batch}${suffix}`,
             );
             extracted.push(result);
             return new Map(
@@ -697,7 +676,7 @@ export const behavior = {
           };
 
           const tops = await render([...byHash.keys()], a.fraction);
-          const first = await read(tops, "");
+          const first = await read(tops);
           const again = a.retryFullPage && a.fraction < 1
             ? [...tops.keys()].filter((h) => {
               const r = first.get(h);
@@ -706,7 +685,7 @@ export const behavior = {
             })
             : [];
           const pages = await render(again, 1);
-          const second = await read(pages, "-page");
+          const second = await read(pages);
 
           for (const [hash, copies] of byHash) {
             const fail = (error: string) => {
@@ -800,7 +779,7 @@ export const behavior = {
         const failure = extracted.map((e) => e.failure).find((f) => f) ?? null;
         const summary = ScanBatchSchema.parse({
           letters: outcomes,
-          batches: extracted.flatMap((e) => e.batch ? [e.batch] : []),
+          batches: [],
           loadMs: extracted[0]?.loadMs ?? null,
           error: failure,
           scannedAt: new Date().toISOString(),
