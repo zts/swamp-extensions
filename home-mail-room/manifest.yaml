@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@zts/home-mail-room"
-version: "2026.11.07.1"
+version: "2026.12.29.1"
 license: MIT
 repository: https://github.com/zts/swamp-extensions
 description: >-
@@ -23,7 +23,8 @@ reports:
 workflows:
   - workflows/process-incoming.yaml
 # Bare name: a pinned version installs exactly that one, and an installed
-# older one is kept either way. The scanner needs extractBatch.
+# older one is kept either way. The scanner needs @zts/qianfan-ocr
+# 2026.12.28.1 or later, for the leaveModelLoadedSeconds argument of extract.
 dependencies:
   - "@zts/qianfan-ocr"
 additionalFiles:
